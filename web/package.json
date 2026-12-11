@@ -1,0 +1,9 @@
+{
+  "name": "lnuguide-api",
+  "private": true,
+  "description": "Serverless email OTP service for LNUGuide (deployed with the web build).",
+  "engines": { "node": ">=20" },
+  "dependencies": {
+    "firebase-admin": "^13.0.0"
+  }
+}

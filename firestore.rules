@@ -1,0 +1,604 @@
+rules_version = '2';
+
+// Roles are set only by the server (custom claim "role"). Clients can never
+// grant themselves guidance access or approve their own verification.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isGuidance() {
+      return signedIn() && request.auth.token.role == 'guidance'
+        && request.auth.token.email is string
+        && request.auth.token.email.matches('^[^/]+$')
+        && exists(/databases/$(database)/documents/staff/$(request.auth.token.email))
+        && get(/databases/$(database)/documents/staff/$(request.auth.token.email)).data.get('uid', null) == request.auth.uid
+        && get(/databases/$(database)/documents/staff/$(request.auth.token.email)).data.get('active', false) == true
+        && get(/databases/$(database)/documents/staff/$(request.auth.token.email)).data.get('role', '') in ['guidance_personnel', 'head_guidance_counselor'];
+    }
+
+    function isStudentIdentity(uid) {
+      return signedIn() && request.auth.uid == uid && request.auth.token.role == 'student';
+    }
+
+    function studentAccountAllowed(uid) {
+      return !exists(/databases/$(database)/documents/students/$(uid))
+        || !('accountStatus' in get(/databases/$(database)/documents/students/$(uid)).data)
+        || get(/databases/$(database)/documents/students/$(uid)).data.accountStatus in ['pending', 'active'];
+    }
+
+    function isStudentOwner(uid) {
+      return isStudentIdentity(uid) && studentAccountAllowed(uid);
+    }
+
+    function validProfile(d) {
+      return d.studentId is string && d.studentId.matches('^[A-Za-z0-9-]{3,30}$')
+        && d.fullName is string && d.fullName.size() >= 2 && d.fullName.size() <= 100
+        && d.email is string && d.email == request.auth.token.email
+        && d.contactNumber is string && d.contactNumber.size() >= 7 && d.contactNumber.size() <= 20
+        && d.college is string && d.college.size() >= 2 && d.college.size() <= 100
+        && d.program is string && d.program.size() >= 2 && d.program.size() <= 100
+        && d.yearLevel is int && d.yearLevel >= 1 && d.yearLevel <= 5;
+    }
+
+    function editable(status) {
+      return status == 'notSubmitted' || status == 'rejected';
+    }
+
+    // Students may only keep their status or move to "pending" (submit/resubmit).
+    function validOwnerChange(uid, o, n) {
+      return (n.status == o.status
+          && n.get('rejectionReason', null) == o.get('rejectionReason', null)
+          && n.get('reviewedBy', null) == o.get('reviewedBy', null)
+          && n.get('reviewedAt', null) == o.get('reviewedAt', null)
+          && n.get('submittedAt', null) == o.get('submittedAt', null)
+          && n.get('qrFileName', null) == o.get('qrFileName', null)
+          && n.get('loadFileName', null) == o.get('loadFileName', null))
+        || (n.status == 'pending'
+          && n.get('rejectionReason', null) == null
+          && n.get('reviewedBy', null) == null
+          && n.get('reviewedAt', null) == null
+          && n.submittedAt == request.time
+          && getAfter(/databases/$(database)/documents/studentLoads/$(uid)).data.updatedAt == request.time
+          && getAfter(/databases/$(database)/documents/studentLoads/$(uid)).data.fileName == n.loadFileName);
+    }
+
+    match /users/{uid} {
+      allow read: if isStudentOwner(uid) || isGuidance();
+      allow write: if false;
+    }
+
+    match /notificationPreferences/{uid} {
+      function owner() {
+        return signedIn() && request.auth.uid == uid
+          && (isGuidance() || isStudentOwner(uid));
+      }
+      function validPreferences(d) {
+        return d.keys().hasOnly(['all', 'message', 'announcement', 'assessment', 'emergency', 'email'])
+          && (!('all' in d) || d.all is bool)
+          && (!('message' in d) || d.message is bool)
+          && (!('announcement' in d) || d.announcement is bool)
+          && (!('assessment' in d) || d.assessment is bool)
+          && (!('emergency' in d) || d.emergency is bool)
+          && (!('email' in d) || d.email is bool);
+      }
+      allow read: if owner();
+      allow create, update: if owner() && validPreferences(request.resource.data);
+      allow delete: if false;
+    }
+
+    match /notificationReads/{uid}/items/{itemId} {
+      function owner() {
+        return signedIn() && request.auth.uid == uid
+          && (isGuidance() || isStudentOwner(uid));
+      }
+      allow read: if owner();
+      allow create, update: if owner()
+        && request.resource.data.keys().hasOnly(['notificationId', 'readAt'])
+        && request.resource.data.notificationId is string
+        && request.resource.data.notificationId.size() > 0
+        && request.resource.data.notificationId.size() <= 1000
+        && request.resource.data.readAt == request.time;
+      allow delete: if false;
+    }
+
+    match /guidanceProfiles/{uid} {
+      function owner() {
+        return isGuidance() && request.auth.uid == uid;
+      }
+      function validGuidanceProfile(d) {
+        return d.keys().hasOnly([
+            'fullName', 'employeeId', 'contactNumber', 'position',
+            'photoBase64', 'updatedAt'])
+          && d.keys().hasAll([
+            'fullName', 'employeeId', 'contactNumber', 'position',
+            'photoBase64', 'updatedAt'])
+          && d.fullName is string && d.fullName.size() >= 2 && d.fullName.size() <= 100
+          && d.employeeId is string && d.employeeId.size() <= 100
+          && d.contactNumber is string && d.contactNumber.size() <= 20
+          && d.position is string && d.position.size() <= 100
+          && d.photoBase64 is string && d.photoBase64.size() <= 300000
+          && d.updatedAt == request.time;
+      }
+      allow read: if owner();
+      allow create, update: if owner() && validGuidanceProfile(request.resource.data);
+      allow delete: if false;
+    }
+
+    // One claim document per Student ID keeps each ID tied to a single account.
+    match /studentIds/{studentId} {
+      allow create: if isStudentOwner(request.auth.uid)
+        && request.resource.data.keys().hasOnly(['uid'])
+        && request.resource.data.uid == request.auth.uid
+        && getAfter(/databases/$(database)/documents/students/$(request.auth.uid)).data.studentId == studentId;
+      allow delete: if isStudentOwner(request.auth.uid) && resource.data.uid == request.auth.uid
+        && editable(get(/databases/$(database)/documents/students/$(request.auth.uid)).data.status)
+        && get(/databases/$(database)/documents/students/$(request.auth.uid)).data.studentId == studentId
+        && getAfter(/databases/$(database)/documents/students/$(request.auth.uid)).data.studentId != studentId;
+      allow read, update: if false;
+    }
+
+    match /students/{uid} {
+      // The session gate must be able to observe a restriction and sign out.
+      allow read: if isStudentIdentity(uid) || isGuidance();
+
+      allow create: if isStudentOwner(uid)
+        && validProfile(request.resource.data)
+        && getAfter(/databases/$(database)/documents/studentIds/$(request.resource.data.studentId)).data.uid == uid
+        && request.resource.data.status == 'notSubmitted'
+        && request.resource.data.keys().hasOnly([
+          'studentId', 'fullName', 'email', 'contactNumber', 'college', 'program',
+          'yearLevel', 'status', 'createdAt', 'updatedAt']);
+
+      allow update: if isStudentOwner(uid)
+        && editable(resource.data.status)
+        && validProfile(request.resource.data)
+        && getAfter(/databases/$(database)/documents/studentIds/$(request.resource.data.studentId)).data.uid == uid
+        && (request.resource.data.studentId == resource.data.studentId
+          || !existsAfter(/databases/$(database)/documents/studentIds/$(resource.data.studentId)))
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'studentId', 'fullName', 'contactNumber', 'college', 'program', 'yearLevel',
+          'status', 'submittedAt', 'loadFileName', 'updatedAt',
+          'rejectionReason', 'reviewedBy', 'reviewedAt'])
+        && validOwnerChange(uid, resource.data, request.resource.data);
+
+      allow update: if isStudentOwner(uid) && resource.data.status == 'pending'
+        && !('loadFileName' in resource.data)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'submittedAt', 'loadFileName', 'updatedAt'])
+        && request.resource.data.submittedAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && getAfter(/databases/$(database)/documents/studentLoads/$(uid)).data.updatedAt == request.time
+        && getAfter(/databases/$(database)/documents/studentLoads/$(uid)).data.fileName == request.resource.data.loadFileName;
+
+      allow update: if isStudentOwner(uid)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'fullName', 'contactNumber', 'homeAddress', 'dateOfBirth', 'updatedAt'])
+        && request.resource.data.fullName is string
+        && request.resource.data.fullName.size() >= 2 && request.resource.data.fullName.size() <= 100
+        && request.resource.data.contactNumber is string
+        && request.resource.data.contactNumber.size() >= 7 && request.resource.data.contactNumber.size() <= 20
+        && request.resource.data.homeAddress is string && request.resource.data.homeAddress.size() <= 500
+        && request.resource.data.dateOfBirth is timestamp
+        && request.resource.data.dateOfBirth <= request.time
+        && request.resource.data.updatedAt == request.time;
+
+      allow update: if isGuidance()
+        && resource.data.status == 'pending'
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'status', 'rejectionReason', 'reviewedBy', 'reviewedAt'])
+        && request.resource.data.reviewedBy == request.auth.token.email
+        && ((request.resource.data.status == 'verified'
+            && resource.data.get('loadFileName', null) is string
+            && exists(/databases/$(database)/documents/studentLoads/$(uid))
+            && get(/databases/$(database)/documents/studentLoads/$(uid)).data.fileName == resource.data.loadFileName)
+          || (request.resource.data.status == 'rejected'
+            && request.resource.data.rejectionReason is string
+            && request.resource.data.rejectionReason.size() > 0
+            && request.resource.data.rejectionReason.size() <= 500));
+
+      allow delete: if false;
+    }
+
+    match /qrUploads/{uid} {
+      allow read: if isStudentOwner(uid) || isGuidance();
+      allow write: if false;
+    }
+
+    match /studentLoads/{uid} {
+      function canSubmit() {
+        return isStudentOwner(uid)
+          && exists(/databases/$(database)/documents/students/$(uid))
+          && (editable(get(/databases/$(database)/documents/students/$(uid)).data.status)
+            || (get(/databases/$(database)/documents/students/$(uid)).data.status == 'pending'
+              && !('loadFileName' in get(/databases/$(database)/documents/students/$(uid)).data)));
+      }
+      function validChunk(index, length) {
+        let chunk = getAfter(/databases/$(database)/documents/studentLoads/$(uid)/chunks/$(index)).data;
+        return chunk.updatedAt == request.time
+          && chunk.dataBase64 is string && chunk.dataBase64.size() == length;
+      }
+      function validChunks(d) {
+        return d.keys().hasOnly(['fileName', 'updatedAt', 'chunkCount', 'encodedLength', 'sizeBytes'])
+          && d.sizeBytes is int && d.sizeBytes > 0 && d.sizeBytes <= 5242880
+          && d.encodedLength is int && d.encodedLength > 0 && d.encodedLength <= 6990508
+          && d.encodedLength * 3 == (d.sizeBytes + ((3 - d.sizeBytes % 3) % 3)) * 4
+          && d.chunkCount is int && d.chunkCount >= 1 && d.chunkCount <= 8
+          && d.encodedLength > (d.chunkCount - 1) * 900000
+          && d.encodedLength <= d.chunkCount * 900000
+          && validChunk('0', d.chunkCount == 1 ? d.encodedLength : 900000)
+          && (d.chunkCount < 2 || validChunk('1', d.chunkCount == 2 ? d.encodedLength - 900000 : 900000))
+          && (d.chunkCount < 3 || validChunk('2', d.chunkCount == 3 ? d.encodedLength - 1800000 : 900000))
+          && (d.chunkCount < 4 || validChunk('3', d.chunkCount == 4 ? d.encodedLength - 2700000 : 900000))
+          && (d.chunkCount < 5 || validChunk('4', d.chunkCount == 5 ? d.encodedLength - 3600000 : 900000))
+          && (d.chunkCount < 6 || validChunk('5', d.chunkCount == 6 ? d.encodedLength - 4500000 : 900000))
+          && (d.chunkCount < 7 || validChunk('6', d.chunkCount == 7 ? d.encodedLength - 5400000 : 900000))
+          && (d.chunkCount < 8 || validChunk('7', d.encodedLength - 6300000));
+      }
+      allow read: if isStudentOwner(uid) || isGuidance();
+      allow create, update: if canSubmit()
+        && ((request.resource.data.keys().hasOnly(['dataBase64', 'fileName', 'updatedAt'])
+          && request.resource.data.dataBase64 is string
+          && request.resource.data.dataBase64.size() > 0
+          && request.resource.data.dataBase64.size() <= 887468)
+          || validChunks(request.resource.data))
+        && request.resource.data.fileName is string
+        && request.resource.data.fileName.size() <= 200
+        && request.resource.data.fileName.matches('(?i)^.*\\.(pdf|jpg|jpeg|png)$')
+        && request.resource.data.updatedAt == request.time
+        && getAfter(/databases/$(database)/documents/students/$(uid)).data.status == 'pending'
+        && getAfter(/databases/$(database)/documents/students/$(uid)).data.loadFileName == request.resource.data.fileName
+        && getAfter(/databases/$(database)/documents/students/$(uid)).data.submittedAt == request.time;
+      allow delete: if false;
+
+      match /chunks/{index} {
+        allow read: if isStudentOwner(uid) || isGuidance();
+        allow create, update, delete: if canSubmit()
+          && index in ['0', '1', '2', '3', '4', '5', '6', '7']
+          && getAfter(/databases/$(database)/documents/studentLoads/$(uid)).data.updatedAt == request.time
+          && getAfter(/databases/$(database)/documents/students/$(uid)).data.submittedAt == request.time
+          && (request.method == 'delete'
+            || (request.resource.data.keys().hasOnly(['dataBase64', 'updatedAt'])
+              && request.resource.data.updatedAt == request.time
+              && request.resource.data.dataBase64 is string
+              && request.resource.data.dataBase64.size() > 0
+              && request.resource.data.dataBase64.size() <= 900000));
+      }
+    }
+
+    function isVerifiedStudent() {
+      return isStudentOwner(request.auth.uid)
+        && exists(/databases/$(database)/documents/students/$(request.auth.uid))
+        && get(/databases/$(database)/documents/students/$(request.auth.uid)).data.status == 'verified'
+        && (!('accountStatus' in get(/databases/$(database)/documents/students/$(request.auth.uid)).data)
+          || get(/databases/$(database)/documents/students/$(request.auth.uid)).data.accountStatus == 'active');
+    }
+
+    function conversationParticipant(d) {
+      return (isVerifiedStudent() && request.auth.uid == d.studentUid)
+        || (isGuidance() && request.auth.uid == d.guidanceUid);
+    }
+
+    match /directConversations/{conversationId} {
+      allow read: if conversationParticipant(resource.data);
+      allow create: if isVerifiedStudent()
+        && request.resource.data.keys().hasOnly([
+          'studentUid', 'guidanceUid', 'studentName', 'studentId', 'guidanceEmail', 'createdAt'])
+        && request.resource.data.studentUid == request.auth.uid
+        && request.resource.data.guidanceUid is string
+        && conversationId == request.auth.uid + '__' + request.resource.data.guidanceUid
+        && request.resource.data.guidanceUid != request.auth.uid
+        && exists(/databases/$(database)/documents/users/$(request.resource.data.guidanceUid))
+        && get(/databases/$(database)/documents/users/$(request.resource.data.guidanceUid)).data.role == 'guidance'
+        && request.resource.data.guidanceEmail == get(/databases/$(database)/documents/users/$(request.resource.data.guidanceUid)).data.email
+        && request.resource.data.guidanceEmail is string
+        && request.resource.data.guidanceEmail.matches('^[^/]+$')
+        && exists(/databases/$(database)/documents/staff/$(request.resource.data.guidanceEmail))
+        && get(/databases/$(database)/documents/staff/$(request.resource.data.guidanceEmail)).data.get('uid', null) == request.resource.data.guidanceUid
+        && get(/databases/$(database)/documents/staff/$(request.resource.data.guidanceEmail)).data.get('active', false) == true
+        && get(/databases/$(database)/documents/staff/$(request.resource.data.guidanceEmail)).data.get('role', '') in ['guidance_personnel', 'head_guidance_counselor']
+        && request.resource.data.studentName == get(/databases/$(database)/documents/students/$(request.auth.uid)).data.fullName
+        && request.resource.data.studentId == get(/databases/$(database)/documents/students/$(request.auth.uid)).data.studentId
+        && request.resource.data.createdAt == request.time;
+      allow update, delete: if false;
+
+      match /messages/{messageId} {
+        allow read: if conversationParticipant(
+          get(/databases/$(database)/documents/directConversations/$(conversationId)).data);
+        allow create: if conversationParticipant(
+          get(/databases/$(database)/documents/directConversations/$(conversationId)).data)
+          && request.resource.data.keys().hasOnly(['senderUid', 'text', 'createdAt'])
+          && request.resource.data.senderUid == request.auth.uid
+          && request.resource.data.text is string
+          && request.resource.data.text.matches('(?s).*\\S.*')
+          && request.resource.data.text.size() <= 4000
+          && request.resource.data.createdAt == request.time;
+        allow update, delete: if false;
+      }
+
+      // Inbox preferences are private to the participant; hiding a thread
+      // never deletes the conversation or its messages.
+      match /inbox/{uid} {
+        allow read: if request.auth != null && request.auth.uid == uid
+          && conversationParticipant(
+            get(/databases/$(database)/documents/directConversations/$(conversationId)).data);
+        allow create, update: if request.auth != null && request.auth.uid == uid
+          && conversationParticipant(
+            get(/databases/$(database)/documents/directConversations/$(conversationId)).data)
+          && request.resource.data.keys().hasOnly(['archived', 'hiddenAt'])
+          && request.resource.data.archived is bool
+          && (request.resource.data.hiddenAt == null
+            || request.resource.data.hiddenAt == request.time
+            || (resource != null && request.resource.data.hiddenAt == resource.data.hiddenAt));
+        allow delete: if false;
+      }
+
+      // A receipt points to an existing message and can only move forward.
+      match /receipts/{uid} {
+        allow read: if conversationParticipant(
+          get(/databases/$(database)/documents/directConversations/$(conversationId)).data);
+        allow create, update: if request.auth != null && request.auth.uid == uid
+          && conversationParticipant(
+            get(/databases/$(database)/documents/directConversations/$(conversationId)).data)
+          && request.resource.data.keys().hasOnly(['messageId', 'readAt'])
+          && request.resource.data.messageId is string
+          && request.resource.data.messageId.size() > 0
+          && exists(/databases/$(database)/documents/directConversations/$(conversationId)/messages/$(request.resource.data.messageId))
+          && request.resource.data.readAt == get(/databases/$(database)/documents/directConversations/$(conversationId)/messages/$(request.resource.data.messageId)).data.createdAt
+          && (resource == null || request.resource.data.readAt > resource.data.readAt
+            || (request.resource.data.readAt == resource.data.readAt
+              && request.resource.data.messageId >= resource.data.messageId));
+        allow delete: if false;
+      }
+    }
+
+    function validAnnouncement(d) {
+      return d.title is string && d.title.size() > 0 && d.title.size() <= 150
+        && d.body is string && d.body.size() > 0 && d.body.size() <= 2000
+        && d.audience is string && d.audience.size() <= 40
+        && d.category is string && d.category.size() <= 40
+        && d.linkUrl is string && d.linkUrl.size() <= 500
+        && d.isPublished is bool
+        && d.get('archived', false) is bool
+        && (!d.get('archived', false) || !d.isPublished)
+        && d.get('publishedAt', request.time) is timestamp;
+    }
+
+    match /announcements/{id} {
+      allow read: if isGuidance() || (isVerifiedStudent() && resource.data.isPublished == true);
+      allow create: if isGuidance() && validAnnouncement(request.resource.data)
+        && request.resource.data.createdBy == request.auth.token.email
+        && request.resource.data.keys().hasOnly([
+          'title', 'body', 'audience', 'category', 'linkUrl', 'isPublished',
+          'createdBy', 'createdAt', 'updatedAt', 'archived', 'publishedAt',
+          'createdByUid', 'authorName'])
+        && (!request.resource.data.keys().hasAny(['createdByUid', 'authorName'])
+          || (request.resource.data.keys().hasAll(['createdByUid', 'authorName'])
+            && request.resource.data.createdByUid == request.auth.uid
+            && request.resource.data.authorName == get(/databases/$(database)/documents/guidanceProfiles/$(request.auth.uid)).data.fullName));
+      allow update: if isGuidance() && validAnnouncement(request.resource.data)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'title', 'body', 'audience', 'category', 'linkUrl', 'isPublished', 'updatedAt',
+          'archived', 'publishedAt']);
+      allow delete: if isGuidance();
+    }
+
+    // Teacher codes are canonical document IDs and remain reserved after removal.
+    match /teacherDirectory/{code} {
+      function validTeacher(d) {
+        return d.keys().hasOnly(['code', 'name', 'department', 'subjects', 'deleted', 'createdAt', 'updatedAt'])
+          && d.keys().hasAll(['code', 'name', 'department', 'subjects', 'deleted', 'createdAt', 'updatedAt'])
+          && code.matches('^[A-Z0-9_-]{1,50}$') && d.code == code
+          && d.name is string && d.name.matches('.*\\S.*') && d.name.size() <= 150
+          && d.department is string && d.department.matches('.*\\S.*') && d.department.size() <= 150
+          && d.subjects is map && d.subjects.size() >= 1 && d.subjects.size() <= 50
+          && d.deleted is bool && d.updatedAt == request.time;
+      }
+      allow read: if isGuidance();
+      allow create: if isGuidance() && validTeacher(request.resource.data)
+        && request.resource.data.deleted == false && request.resource.data.createdAt == request.time;
+      allow update: if isGuidance() && resource.data.deleted == false
+        && validTeacher(request.resource.data)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'department', 'subjects', 'deleted', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // Guidance-only working drafts are not published or accessible to students.
+    function validEvaluationDraft(d) {
+      return d.title is string && d.title.size() > 0 && d.title.size() <= 150
+        && d.instructor is string && d.instructor.size() <= 150
+        && d.subject is string && d.subject.size() <= 150
+        && d.questions is string && d.questions.size() <= 12000
+        && d.get('teacherCode', '') is string && d.get('teacherCode', '').size() <= 150
+        && d.get('subjectCode', '') is string && d.get('subjectCode', '').size() <= 150
+        && d.get('department', '') is string && d.get('department', '').size() <= 150
+        && d.get('assignedDepartment', '') is string && d.get('assignedDepartment', '').size() <= 150
+        && d.get('structuredQuestions', []) is list && d.get('structuredQuestions', []).size() <= 100
+        && d.get('sections', []) is list && d.get('sections', []).size() <= 50
+        && d.get('eligibleYears', []) is list && d.get('eligibleYears', []).size() <= 5
+        && d.get('eligibleYears', []).hasOnly([1, 2, 3, 4, 5])
+        && d.archived is bool;
+    }
+
+    match /evaluationDrafts/{id} {
+      allow read: if isGuidance();
+      allow create: if isGuidance() && validEvaluationDraft(request.resource.data)
+        && request.resource.data.keys().hasOnly([
+          'title', 'instructor', 'subject', 'questions', 'teacherCode', 'subjectCode',
+          'department', 'assignedDepartment', 'structuredQuestions', 'sections', 'eligibleYears', 'archived',
+          'createdBy', 'createdAt', 'updatedAt'])
+        && request.resource.data.createdBy == request.auth.token.email
+        && request.resource.data.archived == false
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+      allow update: if isGuidance() && validEvaluationDraft(request.resource.data)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'title', 'instructor', 'subject', 'questions', 'teacherCode', 'subjectCode',
+          'department', 'assignedDepartment', 'structuredQuestions', 'sections', 'eligibleYears', 'updatedAt'])
+        && resource.data.get('deleted', false) == false
+        && resource.data.archived == false
+        && request.resource.data.updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    function validTeacherAssignment(d) {
+      return d.teacherName is string && d.teacherName.matches('.*\\S.*') && d.teacherName.size() <= 150
+        && d.teacherCode is string && d.teacherCode.matches('.*\\S.*') && d.teacherCode.size() <= 150
+        && d.subjectName is string && d.subjectName.matches('.*\\S.*') && d.subjectName.size() <= 150
+        && d.subjectCode is string && d.subjectCode.matches('.*\\S.*') && d.subjectCode.size() <= 150
+        && d.collegeDepartment is string && d.collegeDepartment.matches('.*\\S.*') && d.collegeDepartment.size() <= 150
+        && d.program is string && d.program.matches('.*\\S.*') && d.program.size() <= 150
+        && d.assignedYearLevel is int && d.assignedYearLevel >= 1 && d.assignedYearLevel <= 5
+        && d.archived is bool;
+    }
+
+    match /teacherAssignments/{id} {
+      allow read: if isGuidance();
+      allow create: if isGuidance() && validTeacherAssignment(request.resource.data)
+        && request.resource.data.keys().hasOnly([
+          'teacherName', 'teacherCode', 'subjectName', 'subjectCode', 'collegeDepartment',
+          'program', 'assignedYearLevel', 'archived', 'createdBy', 'createdAt', 'updatedAt'])
+        && request.resource.data.archived == false
+        && request.resource.data.createdBy == request.auth.token.email
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+      allow update: if isGuidance() && validTeacherAssignment(request.resource.data)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'teacherName', 'teacherCode', 'subjectName', 'subjectCode', 'collegeDepartment',
+          'program', 'assignedYearLevel', 'archived', 'updatedAt'])
+        && request.resource.data.updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    match /assessmentCategories/{id} {
+      allow read: if isGuidance();
+      allow create: if isGuidance()
+        && request.resource.data.keys().hasOnly(['name', 'archived', 'createdBy', 'createdAt', 'updatedAt'])
+        && request.resource.data.name is string && request.resource.data.name.matches('.*\\S.*')
+        && request.resource.data.name.size() <= 150
+        && request.resource.data.archived == false
+        && request.resource.data.createdBy == request.auth.token.email
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+      allow update: if isGuidance()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'archived', 'updatedAt'])
+        && request.resource.data.name is string && request.resource.data.name.matches('.*\\S.*')
+        && request.resource.data.name.size() <= 150 && request.resource.data.archived is bool
+        && request.resource.data.updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    function validAssessmentDraft(d) {
+      return d.title is string && d.title.matches('.*\\S.*') && d.title.size() <= 150
+        && d.description is string && d.description.size() <= 4000
+        && d.instructions is string && d.instructions.size() <= 4000
+        && d.categoryId is string && d.categoryId.size() <= 100
+        && d.questions is list && d.questions.size() <= 100
+        && d.get('sections', []) is list && d.get('sections', []).size() <= 50
+        && d.archived is bool;
+    }
+
+    match /assessmentDrafts/{id} {
+      allow read: if isGuidance();
+      allow create: if isGuidance() && validAssessmentDraft(request.resource.data)
+        && request.resource.data.keys().hasOnly([
+          'title', 'description', 'instructions', 'categoryId', 'questions', 'sections',
+          'archived', 'createdBy', 'createdAt', 'updatedAt'])
+        && request.resource.data.archived == false
+        && request.resource.data.createdBy == request.auth.token.email
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+      allow update: if isGuidance() && validAssessmentDraft(request.resource.data)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'title', 'description', 'instructions', 'categoryId', 'questions', 'sections', 'updatedAt'])
+        && resource.data.get('deleted', false) == false
+        && resource.data.archived == false
+        && request.resource.data.updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    // Published questionnaires contain no answer keys. All writes remain
+    // server-only so the catalogue and its private versions stay consistent.
+    match /publishedForms/{id} {
+      allow read: if isGuidance() || (isVerifiedStudent()
+        && resource.data.published == true
+        && get(/databases/$(database)/documents/students/$(request.auth.uid)).data.yearLevel
+          in resource.data.eligibleYears
+        && (resource.data.kind == 'assessment'
+          || (resource.data.kind == 'evaluation'
+            && resource.data.assignedDepartment != ''
+            && resource.data.assignedDepartment ==
+              get(/databases/$(database)/documents/students/$(request.auth.uid)).data.college)));
+      allow write: if false;
+    }
+
+    match /forms/{formId} {
+      allow read: if isGuidance();
+      allow write: if false;
+
+      match /versions/{versionId} {
+        allow read: if isGuidance();
+        allow write: if false;
+
+        match /responses/{uid} {
+          allow read: if isGuidance() || (isStudentOwner(uid) && isVerifiedStudent()
+            && (get(/databases/$(database)/documents/forms/$(formId)).data.kind == 'assessment'
+            || (get(/databases/$(database)/documents/publishedForms/$(formId)).data.published == true
+            && get(/databases/$(database)/documents/publishedForms/$(formId)).data.number == int(versionId)
+            && get(/databases/$(database)/documents/students/$(uid)).data.yearLevel
+              in get(/databases/$(database)/documents/publishedForms/$(formId)).data.eligibleYears
+            && (get(/databases/$(database)/documents/publishedForms/$(formId)).data.kind == 'assessment'
+              || (get(/databases/$(database)/documents/publishedForms/$(formId)).data.kind == 'evaluation'
+                && get(/databases/$(database)/documents/publishedForms/$(formId)).data.get('assignedDepartment', '') != ''
+                && get(/databases/$(database)/documents/publishedForms/$(formId)).data.get('assignedDepartment', '') ==
+                  get(/databases/$(database)/documents/students/$(uid)).data.college)))));
+          allow write: if false;
+        }
+      }
+    }
+
+    // Students create and read only their own reports; the name and Student ID
+    // must match their verified record so a report cannot be spoofed.
+    match /emergencyReports/{id} {
+      allow read: if isGuidance()
+        || (isVerifiedStudent() && resource.data.studentUid == request.auth.uid);
+      allow create: if isVerifiedStudent()
+        && request.resource.data.keys().hasOnly([
+          'studentUid', 'studentName', 'studentId', 'category', 'description',
+          'status', 'followUpNote', 'createdAt', 'updatedAt'])
+        && request.resource.data.studentUid == request.auth.uid
+        && request.resource.data.studentId == get(/databases/$(database)/documents/students/$(request.auth.uid)).data.studentId
+        && request.resource.data.studentName == get(/databases/$(database)/documents/students/$(request.auth.uid)).data.fullName
+        && request.resource.data.category in [
+          'Bullying or Cyberbullying', 'Academic Stress or Burnout',
+          'Mental Health or Emotional Crisis', 'Family or Personal Problems',
+          'Peer Conflict or Harassment', 'Discrimination or Unfair Treatment',
+          'Campus Safety Concerns', 'Threats, Violence, or Abuse',
+          'Other Urgent Student Concerns',
+          // Older installed clients can still submit their original categories.
+          'Bullying or Harassment', 'Emotional Distress',
+          'Threats or Safety Concerns', 'Other Urgent Incidents']
+        && request.resource.data.description is string
+        && request.resource.data.description.size() >= 10
+        && request.resource.data.description.size() <= 1000
+        && request.resource.data.status == 'new'
+        && request.resource.data.followUpNote == '';
+      allow update: if isGuidance()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'status', 'followUpNote', 'updatedBy', 'updatedAt', 'priority'])
+        && request.resource.data.status in ['new', 'in_review', 'resolved']
+        && request.resource.data.followUpNote is string
+        && request.resource.data.followUpNote.size() <= 1000
+        && request.resource.data.get('priority', 'unassigned') in ['unassigned', 'normal', 'urgent']
+        && request.resource.data.updatedBy == request.auth.token.email;
+      allow delete: if isGuidance();
+    }
+
+    // Everything else (OTP challenges, staff list, health checks) is server-only.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
